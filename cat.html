@@ -975,11 +975,45 @@ function repairBalance(N,reg,cats,deadline,now){
   }
 }
 
+function relaxShapes(N,reg,cats,deadline,now){
+  const maxCell=Math.ceil(N*N/6)+Math.ceil(N/2);
+  const maxSweep=3*N;
+  for(let sweep=0; sweep<maxSweep && now()<deadline; sweep++){
+    let moved=false;
+    for(let i=0;i<N*N;i++){
+      if(cats.has(i)) continue;
+      const A=reg[i];
+      if(regionSize(N,reg,A)<=3) continue;          // 来源抽完还得 ≥3 格，不制造新小块
+      if(!isLeaf(N,reg,i)) continue;
+      const nbs=nbrs(N,i);
+      const sA=nbs.filter(x=>reg[x]===A).length;
+      const byB={};
+      for(const nb of nbs){ const B=reg[nb]; if(B===A) continue; (byB[B]=byB[B]||[]).push(nb); }
+      let bestB=-1, bestGain=0;
+      for(const B in byB){
+        if(regionSize(N,reg,B)>=maxCell) continue;  // 不往已经超上限的大块里喂
+        const gain=byB[B].length-sA;
+        if(gain>bestGain){ bestGain=gain; bestB=B; }
+      }
+      if(bestB<0) continue;
+      reg[i]=bestB;
+      if(regionConnected(N,reg,A,-1)&&regionConnected(N,reg,bestB,-1)&&deduce(N,reg).unknown===0){
+        moved=true;
+      } else {
+        reg[i]=A;
+      }
+    }
+    if(!moved) break;
+  }
+}
+
 // ===== 对外的一次调用：三档降级，几乎不会返回 null =====
 function generate(N,seed,budgetMs,o){
   o = o || {};
   if(o.ladder===false) return generateOnce(N,seed,budgetMs,o);
-  const b1 = Math.round(budgetMs*0.7);           // 严格档七成预算
+  const nw = (typeof performance!=="undefined" ? ()=>performance.now() : ()=>Date.now());
+  const t0=nw(), hardCap=t0+10000;                 // 绝对硬上限 10s，逐档不叠加超时
+  const b1 = Math.round(budgetMs*0.70);          // 严格档七成预算
   const b2 = Math.round(budgetMs*0.22);          // 放宽档两成
   const b3 = Math.round(budgetMs*0.55);          // 兜底档留足，别再开不出局
   const plan = [
@@ -989,18 +1023,21 @@ function generate(N,seed,budgetMs,o){
   ];
   let last=null;
   for(let i=0;i<plan.length;i++){
+    const remain=hardCap-nw();
+    if(remain<300) break;                          // 硬上限耗尽，不再开下一档
     const p=plan[i];
-    const r=generateOnce(N,p.seed,p.budget,{smallCap:p.cap, minSize:p.minSize, noSingle:!!p.noSingle, ladder:false});
+    const tierBudget=Math.min(p.budget, remain);
+    const r=generateOnce(N,p.seed,tierBudget,{smallCap:p.cap, minSize:p.minSize, noSingle:!!p.noSingle, ladder:false});
     if(r && r.reg){
-      // 收尾：先掐 1 格块，再尽量把 2 格块喂到 3 格（只动已唯一解的棋盘）
+      // 收尾：先掐 1 格块，再尽量把 2 格块喂到 3 格，最后松形状（只动已唯一解的棋盘）
       try{
-        const nw = (typeof performance!=="undefined" ? ()=>performance.now() : ()=>Date.now());
         const rr = mulberry32((p.seed+977)|0);
         const catSet = new Set(r.cats);
-        const dl = nw()+500;
+        const dl = Math.min(nw()+(N>=16?900:500), hardCap);
         repairBalance(N, r.reg, catSet, dl, nw);
         repairSingles(N, r.reg, catSet, 0, rr, dl, nw);
         repairSmall(N, r.reg, catSet, smallCapFor(N,0), rr, dl, nw);
+        relaxShapes(N, r.reg, catSet, dl, nw);
         r.small = countSmall(N, r.reg, 2);
       }catch(e){}
       return r;
@@ -1822,7 +1859,7 @@ function validate(n, reg, catsArr){
 var REQ_SEQ = 0;
 function requestBoard(n){
   return new Promise(function(resolve, reject){
-    var budget = n >= 18 ? 5500 : (n >= 15 ? 3200 : 1600);
+    var budget = n >= 18 ? 7000 : (n >= 16 ? 5000 : (n >= 15 ? 3200 : 1600));
     var seed = Math.floor(Math.random() * 2147483647);
     var reqId = ++REQ_SEQ;
     var settled = false;
@@ -1871,7 +1908,7 @@ function requestBoard(n){
         pending = null;
         workerOk = false;
         runSync();
-      }, budget + 1500);
+      }, budget + 3000);
     }else{
       runSync();
     }
