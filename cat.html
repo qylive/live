@@ -951,6 +951,30 @@ function repairSmall(N,reg,cats,cap,rnd,deadline,now){
   return small;
 }
 
+function repairBalance(N,reg,cats,deadline,now){
+  const maxCell=Math.ceil(N*N/6)+Math.ceil(N/2);
+  let guard=0;
+  while(guard++<40*N && now()<deadline){
+    let big=-1,bigSize=0;
+    for(let k=0;k<N;k++){const sz=regionSize(N,reg,k); if(sz>bigSize){bigSize=sz;big=k;}}
+    if(bigSize<=maxCell) break;
+    let moved=false;
+    for(let i=0;i<N*N;i++){
+      if(reg[i]!==big||cats.has(i)||!isLeaf(N,reg,i)) continue;
+      const opts=[];
+      for(const nb of nbrs(N,i)){const kb=reg[nb]; if(kb!==big) opts.push(kb);}
+      if(!opts.length) continue;
+      opts.sort((a,b)=>regionSize(N,reg,a)-regionSize(N,reg,b));
+      const kb=opts[0];
+      if(regionSize(N,reg,kb)>=bigSize-1) continue;
+      reg[i]=kb;
+      if(regionConnected(N,reg,big,-1)&&regionConnected(N,reg,kb,-1)&&deduce(N,reg).unknown===0){moved=true;break;}
+      reg[i]=big;
+    }
+    if(!moved) break;
+  }
+}
+
 // ===== 对外的一次调用：三档降级，几乎不会返回 null =====
 function generate(N,seed,budgetMs,o){
   o = o || {};
@@ -974,6 +998,7 @@ function generate(N,seed,budgetMs,o){
         const rr = mulberry32((p.seed+977)|0);
         const catSet = new Set(r.cats);
         const dl = nw()+500;
+        repairBalance(N, r.reg, catSet, dl, nw);
         repairSingles(N, r.reg, catSet, 0, rr, dl, nw);
         repairSmall(N, r.reg, catSet, smallCapFor(N,0), rr, dl, nw);
         r.small = countSmall(N, r.reg, 2);
@@ -985,7 +1010,7 @@ function generate(N,seed,budgetMs,o){
   return last || {reg:null,cats:null,unknown:0,ms:0,tries:0};
 }
 
-if (typeof module!=='undefined') module.exports={generate,deduce,growRegions,genCats,isLeaf,nbrs,regionSize,countSmall};
+if (typeof module!=='undefined') module.exports={generate,deduce,growRegions,genCats,isLeaf,nbrs,regionSize,countSmall,countSolutions};
 </script>
 
 <script>
