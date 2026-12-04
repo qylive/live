@@ -147,6 +147,7 @@
       <button id="btnOpenKeys" class="primary">开始开启</button>
     </div>
     <div class="key-opts">
+      <label class="key-opt" id="gloryOptWrap"><input id="useGloryFallback" type="checkbox" checked><span>荣耀钥匙不足时用荣耀值补足（20 荣耀值/箱，1000 荣耀值 = 50 箱）</span></label>
       <label class="key-opt"><input id="stopOnNew" type="checkbox"><span>抽到新卡立即停止（剩余批次不再开启、不消耗钥匙）</span></label>
       <label class="key-opt"><input id="stopOnMythic" type="checkbox"><span>抽到神话部队立即停止</span></label>
     </div>
@@ -155,7 +156,7 @@
     <div id="keySummary"></div>
     <div class="table-scroll" style="max-height:260px;margin-top:12px">
       <table>
-        <thead><tr><th>批次</th><th>数量</th><th>宝石</th><th>荣耀</th><th>金币</th><th>新卡</th></tr></thead>
+        <thead><tr><th>批次</th><th>来源</th><th>数量</th><th>宝石</th><th>荣耀</th><th>金币</th><th>新卡</th></tr></thead>
         <tbody id="keyBatchBody"></tbody>
       </table>
     </div>
@@ -247,6 +248,8 @@ const KEY_SPECS = [
   {id:6, name:"闪耀钥匙", max:200}
 ];
 const KEY_IDX_SEED = {0:0, 1:1, 2:2};  // 已在抓包中实测：KeyTypes[0/1/2] 分别对应黄金/荣耀/钻石
+const GLORY_PER_CHEST = 20;            // 荣耀值抽卡：1000 荣耀值 = 50 箱
+const GLORY_BATCH_MAX = 50;            // 荣耀值补足时单批上限（对齐 50 箱 = 1000 荣耀值）
 let keyIdxMap = loadJSON(KEYIDX_KEY, KEY_IDX_SEED);
 let keyBalance = loadJSON(KEYBAL_KEY, null);
 let keyRun = loadJSON(KEYRUN_KEY, null);
@@ -692,9 +695,47 @@ function stockText(spec){
   if(spec.id===5){
     return (typeof keyBalance.Seals==="number") ? `库存：${fmtInt(keyBalance.Seals)} 枚印记（20 枚/把）` : "库存：—";
   }
-  const idx = keyIdxMap[spec.id];
-  if(idx==null || !Array.isArray(keyBalance.KeyTypes) || typeof keyBalance.KeyTypes[idx]!=="number") return "库存：—（首次开启后校准）";
-  return `库存：${fmtInt(keyBalance.KeyTypes[idx])} 把`;
+  const k = keyStockOf(spec.id);
+  const kt = k==null ? "—（首次开启后校准）" : `${fmtInt(k)} 把`;
+  if(spec.id===1){
+    const g = gloryStock();
+    if(g==null) return `库存：${kt}`;
+    return `库存：${kt}｜荣耀值 ${fmtInt(g)}（约可补 ${fmtInt(Math.floor(g/GLORY_PER_CHEST))} 箱）`;
+  }
+  return `库存：${kt}`;
+}
+
+/* 钥匙库存（KeyTypes 对应下标），未知返回 null */
+function keyStockOf(specId){
+  if(!keyBalance || !Array.isArray(keyBalance.KeyTypes)) return null;
+  const i = keyIdxMap[specId];
+  if(i==null || typeof keyBalance.KeyTypes[i]!=="number") return null;
+  return keyBalance.KeyTypes[i];
+}
+
+/* 荣耀值余额 */
+function gloryStock(){
+  return keyBalance && typeof keyBalance.Glory==="number" ? keyBalance.Glory : null;
+}
+
+/* 批次计划：钥匙优先；荣耀钥匙耗尽后按 20 荣耀值/箱 用荣耀值补足 */
+function planKeyBatches(spec, total, allowGlory){
+  const out = [];
+  if(spec.id===5){
+    for(let left=total; left>0; ){ const n=Math.min(spec.max,left); out.push({fund:"seals", amount:n}); left-=n; }
+    return {batches:out, total, keyPart:0, gloryPart:0, gloryCost:0};
+  }
+  const stock = keyStockOf(spec.id);
+  const keyPart = stock==null ? total : Math.min(total, Math.max(0, stock));
+  let gloryPart = 0;
+  if(spec.id===1 && allowGlory && total > keyPart){
+    const g = gloryStock();
+    const want = total - keyPart;
+    gloryPart = g==null ? want : Math.min(want, Math.floor(Math.max(0,g)/GLORY_PER_CHEST));
+  }
+  for(let left=keyPart; left>0; ){ const n=Math.min(spec.max,left); out.push({fund:"key", amount:n}); left-=n; }
+  for(let left=gloryPart; left>0; ){ const n=Math.min(GLORY_BATCH_MAX,left); out.push({fund:"glory", amount:n}); left-=n; }
+  return {batches:out, total:keyPart+gloryPart, keyPart, gloryPart, gloryCost:gloryPart*GLORY_PER_CHEST};
 }
 
 function absorbBalance(hero){
@@ -737,8 +778,8 @@ function calibrateKeyIndex(specId, before, after, spent){
   }
 }
 
-async function callOpenKey(typeId, amount){
-  const extra = {Type:typeId, Amount:amount, FactionId:-1, TutorialId:0, SpendCurrency:(typeId===5), EpicBurningTroops:null};
+async function callOpenKey(typeId, amount, spendCurrency){
+  const extra = {Type:typeId, Amount:amount, FactionId:-1, TutorialId:0, SpendCurrency:!!spendCurrency, EpicBurningTroops:null};
   try{ return await apiCall(envelope("open_key", extra)); }
   catch(e){
     log("开钥匙调用失败，重新登录后重试: "+e.message, "warn");
@@ -761,7 +802,8 @@ function parseKeyBatch(res){
     }
   }
   const ev = res.EventData || {};
-  return {sums, news, troops, keysSpent:num(ev,"KeysSpent"), sealsSpent:num(ev,"SealsSpent"), hero:res.NewHeroData||{}};
+  return {sums, news, troops, keysSpent:num(ev,"KeysSpent"), sealsSpent:num(ev,"SealsSpent"),
+    glorySpent:num(ev,"GlorySpent"), hero:res.NewHeroData||{}};
 }
 
 async function openKeys(){
@@ -773,32 +815,31 @@ async function openKeys(){
   const MAX_TOTAL = 10000;
   if(total>MAX_TOTAL){ total=MAX_TOTAL; input.value=total; log(`单次最多开启 ${MAX_TOTAL} 把，已自动调整`, "warn"); }
 
-  const batches = Math.ceil(total/spec.max);
   const stopOnNew = document.getElementById("stopOnNew").checked;
   const stopOnMythic = document.getElementById("stopOnMythic").checked;
-  const stopParts = [];
-  if(stopOnNew) stopParts.push("抽到新卡");
-  if(stopOnMythic) stopParts.push("抽到神话部队");
-  const costLine = spec.id===5
-    ? `预计消耗公会印记 ${fmtInt(total*spec.sealsPerKey)} 枚（${spec.sealsPerKey} 枚/把）`
-    : `将消耗 ${fmtInt(total)} 把${spec.name}`;
-  const okToOpen = await showDialog({
-    title:"确认开启",
-    message:`开启 ${fmtInt(total)} 把「${spec.name}」\n分 ${batches} 批提交（单批上限 ${spec.max}）\n${costLine}。` +
-      (stopParts.length ? `\n${stopParts.join("或")}会立即停止，剩余批次不再消耗。` : ``) +
-      `\n\n开启会真实消耗游戏内资源，不可撤销。`,
-    okText:"确认开启", cancelText:"取消", showCancel:true
-  });
-  if(!okToOpen) return;
+  const allowGlory = spec.id===1 && document.getElementById("useGloryFallback").checked;
 
   keyBusy = true;
   const btn = document.getElementById("btnOpenKeys");
-  btn.disabled = true; btn.textContent = "开启中…";
+  btn.disabled = true; btn.textContent = "准备中…";
   document.getElementById("keyProgress").textContent = "";
   try{
     if(!token) await login();
     else { try{ await login(); }catch(e){ log("刷新令牌失败，沿用现有令牌: "+e.message, "warn"); } }
     absorbBalance(lastUser);
+
+    // 先按最新余额规划批次：钥匙优先，荣耀钥匙耗尽后按 20 荣耀值/箱 用荣耀值补足
+    const plan = planKeyBatches(spec, total, allowGlory);
+    if(plan.total <= 0){
+      const k = keyStockOf(spec.id), g = gloryStock();
+      log(`钥匙与荣耀值都不足：需要 ${total} 箱，当前钥匙 ${k==null?"未知":k} 把、荣耀值 ${g==null?"未知":g}`, "error");
+      await showDialog({
+        title:"资源不足", tone:"warn",
+        message:`需要开启 ${fmtInt(total)} 箱，当前${spec.name} ${k==null?"未知":fmtInt(k)} 把、荣耀值 ${g==null?"未知":fmtInt(g)}。\n荣耀值按 ${GLORY_PER_CHEST} 荣耀值/箱消耗，请先补充钥匙或荣耀值。`,
+        okText:"知道了"
+      });
+      return;
+    }
 
     // 库存预校验，避免打空批次
     if(spec.id===5 && keyBalance && typeof keyBalance.Seals==="number" && keyBalance.Seals < total*spec.sealsPerKey){
@@ -811,17 +852,47 @@ async function openKeys(){
       });
       return;
     }
-    const idx = keyIdxMap[spec.id];
-    if(spec.id!==5 && keyBalance && idx!=null && Array.isArray(keyBalance.KeyTypes) && typeof keyBalance.KeyTypes[idx]==="number" && keyBalance.KeyTypes[idx] < total){
-      const have = keyBalance.KeyTypes[idx];
-      log(`${spec.name}不足：需要 ${total} 把，当前 ${have} 把`, "error");
+    // 钥匙不足且没有用荣耀值补足时，保持原来的拦截提示
+    if(spec.id!==5 && plan.total < total && !plan.gloryPart){
+      const have = keyStockOf(spec.id);
+      log(`${spec.name}不足：需要 ${total} 把，当前 ${have==null?"未知":have} 把`, "error");
       await showDialog({
         title:`${spec.name}不足`, tone:"warn",
-        message:`需要 ${fmtInt(total)} 把，当前只有 ${fmtInt(have)} 把。\n请减少开启数量，或先在游戏内补充钥匙。`,
+        message:`需要 ${fmtInt(total)} 把，当前只有 ${fmtInt(have)} 把。\n` +
+          (spec.id===1 ? "可勾选“荣耀钥匙不足时用荣耀值补足”，或用荣耀值先抽几箱。" : "请减少开启数量，或先在游戏内补充钥匙。"),
         okText:"知道了"
       });
       return;
     }
+
+    const batches = plan.batches;
+    const batchCount = batches.length;
+
+    const stopParts = [];
+    if(stopOnNew) stopParts.push("抽到新卡");
+    if(stopOnMythic) stopParts.push("抽到神话部队");
+
+    const costLines = [];
+    if(spec.id===5){
+      costLines.push(`预计消耗公会印记 ${fmtInt(plan.total*spec.sealsPerKey)} 枚（${spec.sealsPerKey} 枚/把）`);
+    }else{
+      costLines.push(`${spec.name}开启 ${fmtInt(plan.keyPart)} 箱`);
+      if(plan.gloryPart){
+        const g = gloryStock();
+        costLines.push(`荣耀值补足 ${fmtInt(plan.gloryPart)} 箱，消耗 ${fmtInt(plan.gloryCost)} 荣耀值` + (g==null?"":`（当前 ${fmtInt(g)}）`));
+      }
+    }
+
+    const okToOpen = await showDialog({
+      title:"确认开启",
+      message:`开启 ${fmtInt(plan.total)} 箱「${spec.name}」\n分 ${batchCount} 批提交\n` + costLines.join("\n") + `。` +
+        (plan.total < total ? `\n注意：资源只够 ${fmtInt(plan.total)} 箱，已从 ${fmtInt(total)} 箱自动下调。` : ``) +
+        (stopParts.length ? `\n${stopParts.join("或")}会立即停止，剩余批次不再消耗。` : ``) +
+        `\n\n开启会真实消耗游戏内资源，不可撤销。`,
+      okText:"确认开启", cancelText:"取消", showCancel:true
+    });
+    if(!okToOpen) return;
+    if(plan.total < total){ total = plan.total; input.value = total; }
 
     await ensureTroopNames(); // 神话判定依赖名称字典里的 rarityId
     if(stopOnMythic && (!troopNames || !Object.keys(troopNames).length)){
@@ -832,34 +903,40 @@ async function openKeys(){
     const newMap = {};
     const allTroops = {};
     const rows = [];
-    let done = 0, opened = 0, keysUsed = 0, sealsUsed = 0, aborted = "", stoppedEarly = false;
+    let opened = 0, keyOpened = 0, gloryOpened = 0, keysUsed = 0, sealsUsed = 0, gloryUsed = 0,
+        aborted = "", stoppedEarly = false;
 
-    for(let b=1;b<=batches;b++){
-      const amount = Math.min(spec.max, total-done);
-      document.getElementById("keyProgress").textContent = `正在开启第 ${b}/${batches} 批（${amount} 把）…`;
+    for(let i=0;i<batchCount;i++){
+      const bt = batches[i];
+      const b = i+1;
+      const amount = bt.amount;
+      const fundName = bt.fund==="glory" ? "荣耀值" : bt.fund==="seals" ? "印记" : "钥匙";
+      document.getElementById("keyProgress").textContent = `正在开启第 ${b}/${batchCount} 批（${amount} 箱，${fundName}）…`;
       const before = keyBalance && Array.isArray(keyBalance.KeyTypes) ? keyBalance.KeyTypes.slice() : null;
 
-      const res = await callOpenKey(spec.id, amount);
+      const res = await callOpenKey(spec.id, amount, bt.fund!=="key");
       const pr = parseKeyBatch(res);
       for(const k in agg) agg[k] += pr.sums[k];
       pr.news.forEach(n=>{ newMap[n.id] = (newMap[n.id]||0) + n.n; });
       pr.troops.forEach(t=>{ allTroops[t.id] = (allTroops[t.id]||0) + t.n; });
 
-      const spent = spec.id===5 ? pr.sealsSpent : pr.keysSpent;
-      const expected = spec.id===5 ? amount*spec.sealsPerKey : amount;
-      const openedThis = spec.id===5 ? Math.round(pr.sealsSpent/spec.sealsPerKey) : pr.keysSpent;
-      keysUsed += pr.keysSpent; sealsUsed += pr.sealsSpent;
-      done += amount; opened += openedThis;
-      rows.push({b, amount, opened:openedThis, sums:pr.sums, newCount:pr.news.length});
+      // 按实际消耗折算开了多少箱：钥匙 1 把/箱，印记与荣耀值各 20/箱
+      const sealUnits = spec.sealsPerKey ? (pr.sealsSpent||0)/spec.sealsPerKey : 0;
+      const spentUnits = (pr.keysSpent||0) + sealUnits + (pr.glorySpent||0)/GLORY_PER_CHEST;
+      const openedThis = Math.round(spentUnits);
+      keysUsed += pr.keysSpent; sealsUsed += pr.sealsSpent; gloryUsed += pr.glorySpent;
+      opened += openedThis;
+      if(bt.fund==="glory") gloryOpened += openedThis; else keyOpened += openedThis;
+      rows.push({b, fund:bt.fund, amount, opened:openedThis, sums:pr.sums, newCount:pr.news.length});
 
       if(Array.isArray(pr.hero.KeyTypes)){
         const after = pr.hero.KeyTypes.slice();
         absorbBalance(pr.hero);
-        if(before) calibrateKeyIndex(spec.id, before, after, spent);
+        if(before) calibrateKeyIndex(spec.id, before, after, pr.keysSpent);
       }
 
       const mythicThis = pr.troops.filter(t=>{ const m=troopMeta(t.id); return m && m.rarityId===6; }).length;
-      log(`开钥匙｜第 ${b}/${batches} 批 ${amount} 把｜宝石 +${pr.sums.gem} 荣耀 +${pr.sums.glory} 金币 +${pr.sums.gold}${pr.news.length?` 新卡 ${pr.news.length}`:""}${mythicThis?` 神话 ${mythicThis}`:""}`);
+      log(`开钥匙｜第 ${b}/${batchCount} 批 ${amount} 箱（${fundName}）｜宝石 +${pr.sums.gem} 荣耀 +${pr.sums.glory} 金币 +${pr.sums.gold}${pr.news.length?` 新卡 ${pr.news.length}`:""}${mythicThis?` 神话 ${mythicThis}`:""}`);
 
       const hitNew = stopOnNew && pr.news.length > 0;
       const hitMythic = stopOnMythic && mythicThis > 0;
@@ -867,19 +944,19 @@ async function openKeys(){
       if(hitNew) hitParts.push("新卡");
       if(hitMythic) hitParts.push("神话部队");
 
-      if(spent < expected){
-        aborted = `资源不足，服务器实际只开启了 ${openedThis} 把，已提前结束` +
+      if(spentUnits < amount - 0.5){
+        aborted = `资源不足，服务器实际只开启了 ${openedThis} 箱，已提前结束` +
           (hitParts.length ? `；本批同时抽到${hitParts.join("与")}` : "");
         log(aborted, "warn");
         break;
       }
-      if((hitNew || hitMythic) && b < batches){
+      if((hitNew || hitMythic) && b < batchCount){
         stoppedEarly = true;
-        aborted = `第 ${b} 批抽到${hitParts.join("与")}，已按设置停止；剩余 ${batches-b} 批未开启，不消耗钥匙`;
+        aborted = `第 ${b} 批抽到${hitParts.join("与")}，已按设置停止；剩余 ${batchCount-b} 批未开启，不再消耗钥匙或荣耀值`;
         log(aborted, "warn");
         break;
       }
-      if(b<batches) await new Promise(r=>setTimeout(r, 400));
+      if(b<batchCount) await new Promise(r=>setTimeout(r, 400));
     }
 
     const mythicTroops = Object.entries(allTroops)
@@ -889,15 +966,16 @@ async function openKeys(){
     keyRun = {
       ts:nowMs(), date:localDate(nowMs()),
       typeId:spec.id, typeName:spec.name,
-      requested:total, opened,
+      requested:total, opened, keyOpened, gloryOpened,
       batches:rows, sums:agg,
       newTroops:Object.entries(newMap).map(([id,n])=>({id:Number(id), n})),
       mythicTroops,
       stopOnNew, stopOnMythic, stoppedEarly,
-      keysUsed, sealsUsed, aborted
+      keysUsed, sealsUsed, gloryUsed, aborted
     };
     saveJSON(KEYRUN_KEY, keyRun);
-    log(`开钥匙${stoppedEarly?"提前结束":"完成"}｜共 ${opened} 把｜宝石 +${agg.gem} 荣耀 +${agg.glory} 金币 +${agg.gold}｜新卡 ${keyRun.newTroops.length} 张`);
+    log(`开钥匙${stoppedEarly?"提前结束":"完成"}｜共 ${opened} 箱｜宝石 +${agg.gem} 荣耀 +${agg.glory} 金币 +${agg.gold}` +
+      (gloryUsed?`｜荣耀值 -${gloryUsed}`:"") + `｜新卡 ${keyRun.newTroops.length} 张`);
   }catch(e){
     log("开钥匙异常: "+e.message, "error");
   }finally{
@@ -911,9 +989,13 @@ async function openKeys(){
 function renderKeyPanel(){
   const spec = keySpec();
   document.getElementById("keyStock").textContent = stockText(spec);
+  const gloryWrap = document.getElementById("gloryOptWrap");
+  if(gloryWrap) gloryWrap.style.display = spec.id===1 ? "" : "none";
   document.getElementById("keyHint").textContent = spec.id===5
     ? "公会印记钥匙按 20 枚印记/把消耗，单批上限 50；超出自动分批。开启会真实消耗印记，不可撤销。"
-    : `${spec.name}单批上限 ${spec.max} 把，超出自动分批；开启会真实消耗钥匙，不可撤销。`;
+    : spec.id===1
+      ? "荣耀钥匙单批上限 200 把；钥匙用完后可用荣耀值继续抽（20 荣耀值/箱，1000 荣耀值 = 50 箱），荣耀值部分单批上限 50。开启会真实消耗钥匙与荣耀值，不可撤销。"
+      : `${spec.name}单批上限 ${spec.max} 把，超出自动分批；开启会真实消耗钥匙，不可撤销。`;
 
   const sum = document.getElementById("keySummary");
   const body = document.getElementById("keyBatchBody");
@@ -921,26 +1003,31 @@ function renderKeyPanel(){
 
   if(!keyRun){
     sum.innerHTML = `<div class="empty">尚未开启。选择类型和数量后点击“开始开启”。</div>`;
-    body.innerHTML = `<tr><td colspan="6" class="empty">暂无批次记录</td></tr>`;
+    body.innerHTML = `<tr><td colspan="7" class="empty">暂无批次记录</td></tr>`;
     news.innerHTML = "";
     return;
   }
 
   const s = keyRun.sums || {};
+  const split = [];
+  if(keyRun.keyOpened) split.push(`钥匙 ${fmtInt(keyRun.keyOpened)} 箱`);
+  if(keyRun.gloryOpened) split.push(`荣耀值 ${fmtInt(keyRun.gloryOpened)} 箱（-${fmtInt(keyRun.gloryUsed||0)} 荣耀值）`);
   sum.innerHTML = `
     <div class="key-stats">
-      <div><div class="k">已开启</div><div class="v">${fmtInt(keyRun.opened)} 把</div></div>
+      <div><div class="k">已开启</div><div class="v">${fmtInt(keyRun.opened)} 箱</div></div>
       <div><div class="k">宝石</div><div class="v">+${fmtInt(s.gem||0)}</div></div>
       <div><div class="k">荣耀</div><div class="v">+${fmtInt(s.glory||0)}</div></div>
       <div><div class="k">金币</div><div class="v">+${fmtInt(s.gold||0)}</div></div>
       <div><div class="k">新卡</div><div class="v">${(keyRun.newTroops||[]).length} 张</div></div>
+      ${keyRun.gloryUsed ? `<div><div class="k">荣耀值消耗</div><div class="v">-${fmtInt(keyRun.gloryUsed)}</div></div>` : ``}
     </div>
-    <div class="hint">${esc(keyRun.typeName)}｜${fmtTime(keyRun.ts)}｜其他：灵魂 +${fmtInt(s.soul||0)} · 符文 ${fmtInt(s.rune||0)} · 铸锭 ${fmtInt(s.ingot||0)} · 部队 ${fmtInt(s.troop||0)}${keyRun.aborted?`｜${esc(keyRun.aborted)}`:""}</div>`;
+    <div class="hint">${esc(keyRun.typeName)}｜${fmtTime(keyRun.ts)}${split.length?`｜${split.join(" · ")}`:""}｜其他：灵魂 +${fmtInt(s.soul||0)} · 符文 ${fmtInt(s.rune||0)} · 铸锭 ${fmtInt(s.ingot||0)} · 部队 ${fmtInt(s.troop||0)}${keyRun.aborted?`｜${esc(keyRun.aborted)}`:""}</div>`;
 
   body.innerHTML = (keyRun.batches||[]).map(r=>{
     const rs = r.sums || {};
-    return `<tr><td>第 ${r.b} 批</td><td>${r.amount}</td><td>${rs.gem||0}</td><td>${rs.glory||0}</td><td>${rs.gold||0}</td><td>${r.newCount||0}</td></tr>`;
-  }).join("") || `<tr><td colspan="6" class="empty">暂无批次记录</td></tr>`;
+    const fund = r.fund==="glory" ? "荣耀值" : r.fund==="seals" ? "印记" : "钥匙";
+    return `<tr><td>第 ${r.b} 批</td><td>${fund}</td><td>${r.amount}</td><td>${rs.gem||0}</td><td>${rs.glory||0}</td><td>${rs.gold||0}</td><td>${r.newCount||0}</td></tr>`;
+  }).join("") || `<tr><td colspan="7" class="empty">暂无批次记录</td></tr>`;
 
   const list = keyRun.newTroops || [];
   let newsHtml = `<div class="hint" style="margin-top:10px">新获得卡牌（Type=troop 且 New=true）</div>`;
