@@ -768,6 +768,12 @@ function troopLabel(id){
   return m ? `${esc(m.name)} · #${id}` : `#${id}`;
 }
 
+/* 仅取卡名（日志用），字典未命中时回退 #id */
+function troopNameOf(id){
+  const m = troopMeta(id);
+  return m && m.name ? m.name : `#${id}`;
+}
+
 /* 用每批前后的 KeyTypes 差值反推该类型在数组中的下标（仅普通钥匙） */
 function calibrateKeyIndex(specId, before, after, spent){
   if(specId===5 || !Array.isArray(before) || !Array.isArray(after) || !(spent>0)) return;
@@ -935,14 +941,19 @@ async function openKeys(){
         if(before) calibrateKeyIndex(spec.id, before, after, pr.keysSpent);
       }
 
-      const mythicThis = pr.troops.filter(t=>{ const m=troopMeta(t.id); return m && m.rarityId===6; }).length;
-      log(`开钥匙｜第 ${b}/${batchCount} 批 ${amount} 箱（${fundName}）｜宝石 +${pr.sums.gem} 荣耀 +${pr.sums.glory} 金币 +${pr.sums.gold}${pr.news.length?` 新卡 ${pr.news.length}`:""}${mythicThis?` 神话 ${mythicThis}`:""}`);
+      // 神话部队：日志里同时给出名称，便于直接辨认
+      const mythicList = pr.troops.filter(t=>{ const m=troopMeta(t.id); return m && m.rarityId===6; });
+      const mythicThis = mythicList.length;
+      const mythicNames = mythicList.map(t=>`${troopNameOf(t.id)}×${t.n}`).join("、");
+      const newNames = pr.news.map(n=>`${troopNameOf(n.id)}×${n.n}`).join("、");
+      log(`开钥匙｜第 ${b}/${batchCount} 批 ${amount} 箱（${fundName}）｜宝石 +${pr.sums.gem} 荣耀 +${pr.sums.glory} 金币 +${pr.sums.gold}` +
+        `${pr.news.length?` 新卡 ${pr.news.length}（${newNames}）`:""}${mythicThis?` 神话 ${mythicThis}（${mythicNames}）`:""}`);
 
       const hitNew = stopOnNew && pr.news.length > 0;
       const hitMythic = stopOnMythic && mythicThis > 0;
       const hitParts = [];
       if(hitNew) hitParts.push("新卡");
-      if(hitMythic) hitParts.push("神话部队");
+      if(hitMythic) hitParts.push(`神话部队${mythicNames?`（${mythicNames}）`:""}`);
 
       if(spentUnits < amount - 0.5){
         aborted = `资源不足，服务器实际只开启了 ${openedThis} 箱，已提前结束` +
