@@ -125,7 +125,7 @@
       <label class="field"><span>等待分钟数（须 ≥ 60）</span><input id="waitMinutes" type="number" min="60" value="60"></label>
       <label class="field"><span>随机抖动分钟（0～3）</span><input id="jitterMinutes" type="number" min="0" max="3" step="0.5" value="3"></label>
       <label class="field"><span>每日自动上限（次）</span><input id="maxPerDay" type="number" min="1" value="23"></label>
-      <label class="field"><span>客户端版本（留空由服务器拒绝时自动上调）</span><input id="clientVersion" placeholder="如 9.5.0r86000"></label>
+      <label class="field"><span>客户端版本（留空从 9.4 起步，被拒只在本次会话内上调，不会写入本机）</span><input id="clientVersion" placeholder="如 9.5.0r86000"></label>
     </div>
     <div class="row" style="margin-top:12px;gap:16px">
       <label class="field" style="flex-direction:row;align-items:center;gap:6px"><input id="dryRun" type="checkbox" style="width:auto"><span>试运行（不真正提交）</span></label>
@@ -204,7 +204,8 @@ const API = "https://pcmob.parse.gemsofwar.com/call_function";
 const CFG_KEY = "gow_harvest_cfg";
 const LEDGER_KEY = "gow_harvest_ledger";
 
-/* 起始版本号：只作为试探起点，服务器拒绝时按小步自动上调并保存到本机 */
+/* 起始版本号：只作为试探起点，服务器拒绝时按小步自动上调。
+   注意：上调结果只在本次会话内存里生效，绝不写入本机配置（见下方 sessionClientVersion） */
 const DEFAULT_CLIENT_VERSION = "9.4.0r85161";
 
 const DEFAULTS = {
@@ -216,6 +217,17 @@ const DEFAULTS = {
 };
 
 let cfg = loadJSON(CFG_KEY, DEFAULTS);
+
+/* 登录实际使用的客户端版本号：自适应结果只放在内存，用完即弃。
+   原因：服务器会记住账号用过的最高版本，一旦把探测到的高版本存进配置，
+   下次打开就直接发高版本，账号的版本下限被越推越高，最后连游戏本体都登不进去。 */
+let sessionClientVersion = null;
+function curClientVer(){ return sessionClientVersion || cfg.clientVersion || DEFAULT_CLIENT_VERSION; }
+/* 清理历史遗留：早期版本会把自适应结果写进配置，凡不是用户手填的一律回落到起点 */
+if(!cfg.verManual && cfg.clientVersion && cfg.clientVersion !== DEFAULT_CLIENT_VERSION){
+  cfg.clientVersion = DEFAULT_CLIENT_VERSION;
+  saveJSON(CFG_KEY, cfg);
+}
  // 用户名一律由邀请码反查：旧配置没记录来源、或邀请码已变更的，直接丢弃缓存
 if(cfg.username && cfg.usernameCode !== cfg.inviteCode){ cfg.username = ""; cfg.usernameCode = ""; }
 let ledger = loadJSON(LEDGER_KEY, []);
@@ -320,7 +332,7 @@ function envelope(fn, extra={}){
   return Object.assign({
     functionName: fn,
     username: cfg.username, password: cfg.password,
-    clientCallTime: nowMs(), clientVersion: cfg.clientVersion,
+    clientCallTime: nowMs(), clientVersion: curClientVer(),
     ServerToken: token, platform: cfg.platform,
     analyticsSessionId: sessionId, lc: cfg.lc,
     paymentCountry: cfg.paymentCountry, paymentCurrency: cfg.paymentCurrency
@@ -373,19 +385,19 @@ async function doLogin(){
   token = r.ServerToken;
   if(!token) throw new Error("登录未下发 ServerToken");
   lastUser = r.pUser || null;
-  log(`登录成功，会话令牌已刷新（客户端版本 ${cfg.clientVersion}）`);
+  log(`登录成功，会话令牌已刷新（客户端版本 ${curClientVer()}）`);
   return r;
 }
 
 let verAdapting = null;
-/* 被服务器判定版本过旧时，逐档向上试探，命中即保存到本机（每个浏览器各自保存，互不影响） */
+/* 被服务器判定版本过旧时，逐档向上试探；命中后只在本次会话内生效，不写入本机配置 */
 async function adaptClientVersion(){
   if(verAdapting) return verAdapting;
   verAdapting = (async()=>{
-    const from = cfg.clientVersion;
+    const from = curClientVer();
     const cands = clientVerCandidates(from);
     for(const v of cands){
-      cfg.clientVersion = v;
+      sessionClientVersion = v;
       try{
         const r = await apiCall(envelope("login_user", {
           facebook:0, fullScreen:1, hint:2, music:1, rated:0,
@@ -395,20 +407,17 @@ async function adaptClientVersion(){
         if(r && r.ServerToken){
           token = r.ServerToken;
           lastUser = r.pUser || null;
-          saveJSON(CFG_KEY, cfg);
-          const verEl = document.getElementById("clientVersion");
-          if(verEl) verEl.value = v;
-          log(`客户端版本号已自适应：${from} → ${v}（已保存到本机）`, "warn");
+          log(`客户端版本号已自适应：${from} → ${v}（仅本次会话生效，不会保存；下次打开仍从 ${DEFAULT_CLIENT_VERSION} 起步）`, "warn");
           return r;
         }
       }catch(e){
         if(!/DOWNLOAD_NEW_VERSION/.test(e.message)){
-          cfg.clientVersion = from; saveJSON(CFG_KEY, cfg);
+          sessionClientVersion = null;
           throw e;
         }
       }
     }
-    cfg.clientVersion = from; saveJSON(CFG_KEY, cfg);
+    sessionClientVersion = null;
     return null;
   })();
   try{ return await verAdapting; } finally { verAdapting = null; }
@@ -420,17 +429,17 @@ async function login(){
     return await doLogin();
   }catch(e){
     if(!/DOWNLOAD_NEW_VERSION/.test(e.message)) throw e;
-    log(`服务器已拒绝当前客户端版本号 ${cfg.clientVersion}（游戏可能已更新），正在自动匹配新版本号…`, "warn");
+    log(`服务器已拒绝当前客户端版本号 ${curClientVer()}（游戏可能已更新），正在本次会话内自动匹配新版本号…`, "warn");
     const r = await adaptClientVersion();
     if(r) return r;
-    throw new Error(`客户端版本号自动匹配失败（当前 ${cfg.clientVersion}），请在设置里手动填写游戏内显示的最新版本号`);
+    throw new Error(`客户端版本号自动匹配失败（当前 ${curClientVer()}），请在设置里手动填写游戏内显示的最新版本号`);
   }
 }
 
 async function resolveUsername(){
   if(!cfg.inviteCode) throw new Error("请先填写邀请码");
   const u = await apiCall({
-    clientVersion:cfg.clientVersion, platform:cfg.platform,
+    clientVersion:curClientVer(), platform:cfg.platform,
     functionName:"download_user_names", SearchText:cfg.inviteCode, StartAt:0, Limit:500
   });
   const list = u.Usernames || [];
@@ -439,7 +448,7 @@ async function resolveUsername(){
   const item = list.find(x=>String(x.Name||"").toLowerCase()===want) || (list.length===1?list[0]:null);
   if(!item) throw new Error("邀请码未查到唯一账号");
   const prof = await apiCall({
-    clientVersion:cfg.clientVersion, platform:cfg.platform,
+    clientVersion:curClientVer(), platform:cfg.platform,
     functionName:"get_hero_profile", Id:item.Id
   });
   const pd = prof.ProfileData || {};
@@ -469,11 +478,11 @@ async function ensureUsername(){
 }
 
 async function fetchProfile(){
-  const u = await apiCall({clientVersion:cfg.clientVersion,platform:cfg.platform,functionName:"download_user_names",SearchText:cfg.inviteCode,StartAt:0,Limit:500});
+  const u = await apiCall({clientVersion:curClientVer(),platform:cfg.platform,functionName:"download_user_names",SearchText:cfg.inviteCode,StartAt:0,Limit:500});
   const list=u.Usernames||[];
   const want=String(cfg.inviteCode||"").trim().toLowerCase();
   const item=list.find(x=>String(x.Name||"").toLowerCase()===want)||(list.length===1?list[0]:null); if(!item) return null;
-  const prof=await apiCall({clientVersion:cfg.clientVersion,platform:cfg.platform,functionName:"get_hero_profile",Id:item.Id});
+  const prof=await apiCall({clientVersion:curClientVer(),platform:cfg.platform,functionName:"get_hero_profile",Id:item.Id});
   const pd=prof.ProfileData||{};
   if(typeof pd.ServerTime==="number") clockOffset = Date.now()-pd.ServerTime;
   return pd;
@@ -658,7 +667,7 @@ function readForm(){
     waitMinutes:Number(document.getElementById("waitMinutes").value)||60,
     jitterMinutes:Number(document.getElementById("jitterMinutes").value)||0,
     maxPerDay:Number(document.getElementById("maxPerDay").value)||23,
-    clientVersion:document.getElementById("clientVersion").value.trim() || cfg.clientVersion || DEFAULT_CLIENT_VERSION,
+    clientVersion:document.getElementById("clientVersion").value.trim() || curClientVer(),
     dryRun:document.getElementById("dryRun").checked
   };
 }
@@ -683,6 +692,9 @@ async function saveConfig(){
   }
   const prevCode=cfg.inviteCode;
   Object.assign(cfg,f);
+  // 只有手填的版本号才允许落到配置里；自适应探测的结果永远留在内存
+  cfg.verManual = true;
+  sessionClientVersion = null;
   if(cfg.inviteCode!==prevCode){ cfg.username=""; cfg.usernameCode=""; }
   if(cfg.inviteCode){
     try{ await ensureUsername(); log("已按邀请码自动获取用户名"); }
