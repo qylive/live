@@ -125,7 +125,7 @@
       <label class="field"><span>等待分钟数（须 ≥ 60）</span><input id="waitMinutes" type="number" min="60" value="60"></label>
       <label class="field"><span>随机抖动分钟（0～3）</span><input id="jitterMinutes" type="number" min="0" max="3" step="0.5" value="3"></label>
       <label class="field"><span>每日自动上限（次）</span><input id="maxPerDay" type="number" min="1" value="23"></label>
-      <label class="field"><span>客户端版本（留空从 9.4 起步，被拒只在本次会话内上调，不会写入本机）</span><input id="clientVersion" placeholder="如 9.5.0r86000"></label>
+      <label class="field"><span>客户端版本（留空从 9.4 起步，被拒只上调一档，仍不行请手填）</span><input id="clientVersion" placeholder="如 9.5.0r86000"></label>
     </div>
     <div class="row" style="margin-top:12px;gap:16px">
       <label class="field" style="flex-direction:row;align-items:center;gap:6px"><input id="dryRun" type="checkbox" style="width:auto"><span>试运行（不真正提交）</span></label>
@@ -363,17 +363,13 @@ function cmpClientVer(x, y){
   if(!p || !q) return 0;
   return (p.a-q.a) || (p.b-q.b) || (p.c-q.c) || (p.r-q.r);
 }
-/* 候选版本：同主版本依次 +1 小版本（最多 4 档），再退一步到下一个主版本 */
+/* 只上调一档：同主版本 +1 小版本，保留 patch 与 r 段。
+   服务器按账号记录“用过的最高版本”且不可回退，多档连试会把账号的版本下限越推越高，
+   最后连游戏本体都登不进去，所以这里只给一个候选，失败一律交给用户手填。 */
 function clientVerCandidates(cur){
   const p = parseClientVer(cur) || parseClientVer(DEFAULT_CLIENT_VERSION);
-  const out = [];
-  const add = (a,b)=>{
-    const v = `${a}.${b}.${p.c}r${p.r}`;
-    if(!out.includes(v) && cmpClientVer(v, cur) > 0) out.push(v);
-  };
-  for(let i=1;i<=5;i++) add(p.a, p.b+i);
-  add(p.a+1, 0);
-  return out;
+  const v = `${p.a}.${p.b+1}.${p.c}r${p.r}`;
+  return cmpClientVer(v, cur) > 0 ? [v] : [];
 }
 
 async function doLogin(){
@@ -390,34 +386,35 @@ async function doLogin(){
 }
 
 let verAdapting = null;
-/* 被服务器判定版本过旧时，逐档向上试探；命中后只在本次会话内生效，不写入本机配置 */
+/* 被服务器判定版本过旧时，最多只上调一档；仍被拒就停下，交给用户在设置里手填。
+   命中的版本只在本次会话内生效，不写入本机配置。 */
 async function adaptClientVersion(){
   if(verAdapting) return verAdapting;
   verAdapting = (async()=>{
     const from = curClientVer();
-    const cands = clientVerCandidates(from);
-    for(const v of cands){
-      sessionClientVersion = v;
-      try{
-        const r = await apiCall(envelope("login_user", {
-          facebook:0, fullScreen:1, hint:2, music:1, rated:0,
-          savetime:1423527580051, sound:1,
-          ConsoleId: cfg.steamid, Platform:2, GetDebugTasks:false, language: cfg.lc
-        }));
-        if(r && r.ServerToken){
-          token = r.ServerToken;
-          lastUser = r.pUser || null;
-          log(`客户端版本号已自适应：${from} → ${v}（仅本次会话生效，不会保存；下次打开仍从 ${DEFAULT_CLIENT_VERSION} 起步）`, "warn");
-          return r;
-        }
-      }catch(e){
-        if(!/DOWNLOAD_NEW_VERSION/.test(e.message)){
-          sessionClientVersion = null;
-          throw e;
-        }
+    const next = clientVerCandidates(from)[0];
+    if(!next) return null;
+    sessionClientVersion = next;
+    try{
+      const r = await apiCall(envelope("login_user", {
+        facebook:0, fullScreen:1, hint:2, music:1, rated:0,
+        savetime:1423527580051, sound:1,
+        ConsoleId: cfg.steamid, Platform:2, GetDebugTasks:false, language: cfg.lc
+      }));
+      if(r && r.ServerToken){
+        token = r.ServerToken;
+        lastUser = r.pUser || null;
+        log(`客户端版本号已自适应：${from} → ${next}（仅本次会话生效，不会保存；下次打开仍从 ${DEFAULT_CLIENT_VERSION} 起步）`, "warn");
+        return r;
+      }
+    }catch(e){
+      if(!/DOWNLOAD_NEW_VERSION/.test(e.message)){
+        sessionClientVersion = null;
+        throw e;
       }
     }
     sessionClientVersion = null;
+    log(`已尝试上调到 ${next}，服务器仍要求更高版本号；为避免把账号的版本下限继续推高，不再自动试探`, "error");
     return null;
   })();
   try{ return await verAdapting; } finally { verAdapting = null; }
@@ -429,10 +426,10 @@ async function login(){
     return await doLogin();
   }catch(e){
     if(!/DOWNLOAD_NEW_VERSION/.test(e.message)) throw e;
-    log(`服务器已拒绝当前客户端版本号 ${curClientVer()}（游戏可能已更新），正在本次会话内自动匹配新版本号…`, "warn");
+    log(`服务器已拒绝当前客户端版本号 ${curClientVer()}（游戏可能已更新），尝试上调一档…`, "warn");
     const r = await adaptClientVersion();
     if(r) return r;
-    throw new Error(`客户端版本号自动匹配失败（当前 ${curClientVer()}），请在设置里手动填写游戏内显示的最新版本号`);
+    throw new Error(`客户端版本号不匹配（当前 ${curClientVer()}，已尝试上调一档仍被拒），请到设置里手动填写游戏内显示的最新版本号`);
   }
 }
 
