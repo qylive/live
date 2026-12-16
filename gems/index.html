@@ -233,11 +233,10 @@ if(cfg.username && cfg.usernameCode !== cfg.inviteCode){ cfg.username = ""; cfg.
 let ledger = loadJSON(LEDGER_KEY, []);
 /* ---------- 会话令牌缓存 ----------
    login_user 的响应是整包玩家数据（实测约 1.7 MB，耗时 10–27 秒），而 ServerToken 只是个 12 位随机串。
-   以前每次刷新都要重登一次，纯属浪费；现在把令牌连同获取时间存到本机，刷新后直接沿用，
-   只有服务器明确不认这个令牌时（被游戏端顶掉、过期）才重登一次。
+   以前每次刷新都要重登一次，纯属浪费；现在把令牌连同获取时间存到本机，刷新后一直沿用，
+   不设过期时间：只有真正调用（收菜/开箱）被服务器拒绝时，才重新登录一次再重试。
    注：本机配置里本来就以明文存放账号口令，这里只多存一个短期令牌，不含密码。 */
 const SESSION_KEY = "gow_session";
-const SESSION_TTL_MS = 7*24*60*60*1000;  // 超过 7 天不再沿用，直接重登（令牌真实有效期未知，靠失败重登兜底）
 let token = null;
 let tokenFromCache = false;   // 当前令牌来自本地缓存（未被本次会话验证过）
 let tokenSavedAt = null;
@@ -255,8 +254,7 @@ function loadCachedToken(){
   const o = loadJSON(SESSION_KEY, null);
   if(!o || !o.t) return null;
   if(o.code && cfg.inviteCode && o.code !== cfg.inviteCode) return null; // 换了邀请码，旧令牌属于别的账号
-  if(!o.at || Date.now()-o.at > SESSION_TTL_MS) return null;
-  return o;
+  return o;   // 不按时间作废：有效性交给真正调用失败后的重登兜底
 }
 (function adoptCachedToken(){
   const o = loadCachedToken();
@@ -1359,8 +1357,8 @@ render();
 if(cfg.inviteCode) refreshIdentity();
 if(token && tokenFromCache && tokenSavedAt){
   const mins = Math.max(1, Math.round((Date.now()-tokenSavedAt)/60000));
-  const age = mins < 60 ? `${mins} 分钟` : `${(mins/60).toFixed(1)} 小时`;
-  log(`已沿用上次的会话令牌（${age}前获取），本次无需重新登录；服务器若不认会自动重登一次`);
+  const age = mins < 60 ? `${mins} 分钟` : mins < 48*60 ? `${(mins/60).toFixed(1)} 小时` : `${Math.floor(mins/1440)} 天`;
+  log(`已沿用上次的会话令牌（${age}前获取），本次无需重新登录；收菜时若服务器不认再自动重登一次`);
 }
 log("页面已就绪，填写邀请码与密码后可开始调度");
 </script>
