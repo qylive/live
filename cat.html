@@ -593,6 +593,41 @@ function growRegions(N,s,rnd,p){
   if(filled<N*N) return null;
   return reg;
 }
+// 2.5) 开局补丁：growRegions 偶尔会把某块挤到只剩 1~2 格（出生即白给），
+// 在进入难度搜索前先从最大的邻居身上抽叶子格把它喂到 >= minSz，避免 1 格块一路活到棋盘上。
+function seedMinSize(N,reg,cats,minSz){
+  for(let guard=0; guard<6*N; guard++){
+    let k=-1, kSize=1e9;
+    for(let j=0;j<N;j++){
+      const sz=regionSize(N,reg,j);
+      if(sz>0 && sz<minSz && sz<kSize){ kSize=sz; k=j; }
+    }
+    if(k<0) return;
+    let moved=false;
+    const cells=[];
+    for(let i=0;i<N*N;i++) if(reg[i]===k) cells.push(i);
+    for(const i of cells){
+      const opts=[];
+      for(const nb of nbrs(N,i)){
+        const B=reg[nb];
+        if(B===k || cats.has(nb)) continue;
+        if(regionSize(N,reg,B)<=minSz+2) continue;    // 别把捐赠者也抽成小块
+        if(!isLeaf(N,reg,nb)) continue;
+        opts.push(nb);
+      }
+      opts.sort((a,b)=>regionSize(N,reg,b)-regionSize(N,reg,a));
+      for(const nb of opts){
+        const B=reg[nb];
+        reg[nb]=k;
+        if(regionConnected(N,reg,B,-1)){ moved=true; break; }   // k 与新格相邻，必仍连通
+        reg[nb]=B;
+      }
+      if(moved) break;
+    }
+    if(!moved) return;
+  }
+}
+
 // 3) 叶格：拿走它不会让所在色块断开
 function regionConnected(N,reg,k,exceptCell){
   let start=-1, total=0;
@@ -765,6 +800,10 @@ function generateOnce(N,seed,budgetMs,opts){
     if(!reg) continue;
     const cats=new Set();
     for(let r=0;r<N;r++) cats.add(r*N+s[r]);
+    seedMinSize(N,reg,cats,3);        // 起手补丁：不许有 1~2 格的“出生白给”块
+    let mnNow=1e9;
+    for(let j=0;j<N;j++){ const sz0=regionSize(N,reg,j); if(sz0>0 && sz0<mnNow) mnNow=sz0; }
+    if(mnNow<3) continue;             // 补不起来就换个布局，别把白给块塞进难度搜索
     let res=deduce(N,reg);
     // 目标函数按字典序：先把未定格压到 0（=唯一解），再收拾白给小块。
     // 加权成一维标量，白给块数量永远压不过"少 1 个未定格"，但同分时会继续往少的走。
@@ -1007,6 +1046,87 @@ function relaxShapes(N,reg,cats,deadline,now){
   }
 }
 
+// ===== 边界平直化：消掉「A B / B A」棋盘格阶梯（参考示例盘的整齐切边）=====
+// 2x2 棋盘格把周长浪费在上下左右反复折返上；把它改成两条平行直边，
+// 面积完全不变（各自 2 格），周长减 4，块形立刻变「整齐的拼布」。
+function straightenEdges(N,reg,cats,deadline,now){
+  const maxSweep=3;
+  for(let sweep=0;sweep<maxSweep;sweep++){
+    if(now()>=deadline) return;
+    let moved=false;
+    for(let r=0;r<N-1;r++){
+      for(let c=0;c<N-1;c++){
+        if(now()>=deadline) return;
+        const i=r*N+c, j=i+1, k=i+N, l=k+1;
+        const A=reg[i], B=reg[j], C=reg[k], D=reg[l];
+        if(A!==D || B!==C || A===B) continue;        // 只处理 A B / B A
+        if(cats.has(l)) continue;                     // l 要换色，猫格动不得
+        // 方案一：上排归 A、下排归 B（动 j、l）
+        if(!cats.has(j)){
+          reg[j]=A; reg[l]=B;
+          if(regionConnected(N,reg,A,-1)&&regionConnected(N,reg,B,-1)&&deduce(N,reg).unknown===0){
+            moved=true; continue;
+          }
+          reg[j]=B; reg[l]=A;
+        }
+        // 方案二：左列归 A、右列归 B（动 k、l）
+        if(!cats.has(k)){
+          reg[k]=A; reg[l]=B;
+          if(regionConnected(N,reg,A,-1)&&regionConnected(N,reg,B,-1)&&deduce(N,reg).unknown===0){
+            moved=true;
+          } else {
+            reg[k]=B; reg[l]=A;
+          }
+        }
+      }
+    }
+    if(!moved) break;
+  }
+}
+
+// ===== 尺寸分级：把「3 格碎渣」并到 5 格以上，向示例盘那种「一大 + 若干中块」靠 =====
+// 只从明显偏大的邻居身上抽叶格（≥8 格才当捐赠者），抽一格格检连通 + 唯一解。
+function liftTiny(N,reg,cats,floor,deadline,now){
+  let guard=0, maxIter=10*N;
+  while(guard++<maxIter && now()<deadline){
+    // 偏小的块按从小到大排队，逐个尝试；整轮都没进展才收手
+    const tiny=[];
+    for(let k=0;k<N;k++){
+      const sz=regionSize(N,reg,k);
+      if(sz>0 && sz<floor) tiny.push([sz,k]);
+    }
+    if(!tiny.length) return;
+    tiny.sort((a,b)=>a[0]-b[0]);
+    let moved=false;
+    for(const t of tiny){
+      const s=t[1], cells=[];
+      for(let q=0;q<N*N;q++) if(reg[q]===s) cells.push(q);
+      let done=false;
+      for(const sc of cells){
+        const opts=[];
+        for(const nb of nbrs(N,sc)){
+          const B=reg[nb];
+          if(B===s || cats.has(nb)) continue;
+          if(regionSize(N,reg,B)<6) continue;         // 只从够大的邻居身上抽，别把别人抽小了
+          if(!isLeaf(N,reg,nb)) continue;
+          opts.push(nb);
+        }
+        opts.sort((a,b)=>regionSize(N,reg,b)-regionSize(N,reg,a));   // 先抽最大的
+        for(const nb of opts){
+          const B=reg[nb];
+          reg[nb]=s;
+          if(regionConnected(N,reg,s,-1)&&regionConnected(N,reg,B,-1)&&deduce(N,reg).unknown===0){
+            moved=true; done=true; break;
+          }
+          reg[nb]=B;
+        }
+        if(done) break;
+      }
+    }
+    if(!moved) return;
+  }
+}
+
 // ===== 对外的一次调用：三档降级，几乎不会返回 null =====
 function generate(N,seed,budgetMs,o){
   o = o || {};
@@ -1018,8 +1138,8 @@ function generate(N,seed,budgetMs,o){
   const b3 = Math.round(budgetMs*0.55);          // 兜底档留足，别再开不出局
   const plan = [
     {cap:smallCapFor(N,0),        minSize:2, budget:b1, seed:seed*2+1, noSingle:true},
-    {cap:smallCapFor(N,1),        minSize:1, budget:b2, seed:seed*3+7},
-    {cap:20,                      minSize:1, budget:b3, seed:seed*5+13}
+    {cap:smallCapFor(N,1),        minSize:2, budget:b2, seed:seed*3+7},
+    {cap:20,                      minSize:2, budget:b3, seed:seed*5+13}
   ];
   let last=null;
   for(let i=0;i<plan.length;i++){
@@ -1037,7 +1157,11 @@ function generate(N,seed,budgetMs,o){
         repairBalance(N, r.reg, catSet, dl, nw);
         repairSingles(N, r.reg, catSet, 0, rr, dl, nw);
         repairSmall(N, r.reg, catSet, smallCapFor(N,0), rr, dl, nw);
-        relaxShapes(N, r.reg, catSet, dl, nw);
+        const floorS = N<=10 ? 3 : (N<=14 ? 4 : 5);
+        liftTiny(N, r.reg, catSet, floorS, dl, nw);      // 先把碎渣喂大
+        relaxShapes(N, r.reg, catSet, dl, nw);           // 再收枝杈
+        straightenEdges(N, r.reg, catSet, dl, nw);       // 再消阶梯
+        liftTiny(N, r.reg, catSet, floorS, dl, nw);      // 形状动过之后补一遍碎渣
         r.small = countSmall(N, r.reg, 2);
       }catch(e){}
       return r;
