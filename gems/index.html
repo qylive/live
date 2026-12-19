@@ -165,6 +165,29 @@
   </section>
 
   <section class="panel">
+    <div class="row" style="justify-content:space-between;margin-bottom:12px">
+      <h2 style="margin-bottom:0">公会印记紫球（批量开启）</h2>
+      <div class="row" style="gap:8px">
+        <span class="tag" id="orbStock">库存：—</span>
+      </div>
+    </div>
+    <div class="key-form">
+      <label class="field"><span>紫球类型</span><select id="orbType"></select></label>
+      <label class="field"><span>开启数量（个）</span><input id="orbAmount" type="number" min="1" step="1" value="1"></label>
+      <button id="btnOpenOrbs" class="primary">开始开启</button>
+    </div>
+    <div class="hint" id="orbHint"></div>
+    <div class="hint" id="orbProgress" style="margin-top:4px"></div>
+    <div id="orbSummary"></div>
+    <div class="table-scroll" style="max-height:260px;margin-top:12px">
+      <table>
+        <thead><tr><th>次序</th><th>紫球</th><th>印记</th><th>印记余额</th><th>本周公会印记</th></tr></thead>
+        <tbody id="orbBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel">
     <div class="row" style="justify-content:space-between;margin-bottom:10px">
       <h2 style="margin-bottom:0">收菜记录与报表 <span class="tag">后续可扩展图表统计</span></h2>
       <label class="field" style="flex-direction:row;align-items:center;gap:6px;width:auto"><span>日期筛选</span><input id="filterDate" type="date" style="width:auto"></label>
@@ -305,6 +328,22 @@ let lastUser = null;
 let troopNames = null;        // troop id -> 名称（来自 Taran 数据镜像）
 let troopNamesLoading = null;
 
+/* ===================== 公会印记紫球状态 ===================== */
+/* claim_seals：OrbUsed = 球类型（6 小球 +300 印记、7 大球 +1500 印记，-1 表示不开球），
+   OrbUsedCount = 使用前的库存数量。游戏内一次只能开一个球，所以"批量"就是逐个串行调用。
+   球的库存在响应 NewHeroData.Orbs（键为字符串的映射）里，且只在发生变化时才返回，
+   因此第一次成功开启后就能校准，之后一直沿用；未知时宁可不报这个字段，也不编一个数字。 */
+const ORBRUN_KEY = "gow_orb_lastrun";
+const ORB_SPECS = [
+  {id:6, name:"紫球（小）", seals:300},
+  {id:7, name:"紫球（大）", seals:1500}
+];
+const CLAIM_SEALS_TIMEOUT_MS = 120000;  // 实测单次 claim_seals 31–41 秒，用默认 30 秒超时会误判成失败
+const ORB_OPEN_MAX = 500;               // 单次最多开 500 个，防止误填
+const ORB_GAP_MS = 600;                 // 两次开启之间的间隔
+let orbRun = loadJSON(ORBRUN_KEY, null);
+let orbBusy = false;
+
 /* ===================== 工具 ===================== */
 function loadJSON(key, fallback){
   try{ const v = localStorage.getItem(key); return v ? JSON.parse(v) : JSON.parse(JSON.stringify(fallback)); }
@@ -391,9 +430,10 @@ function isNetworkError(e){
   return /failed to fetch|networkerror|load failed|network request failed|请求超时|网络不可达|ERR_(TIMED_OUT|CONNECTION|NETWORK|INTERNET|NAME|PROXY|SSL|CERT|ADDRESS|EMPTY|HTTP2)/i.test(m);
 }
 
-async function apiCall(body){
+async function apiCall(body, timeoutMs){
+  const limit = (typeof timeoutMs==="number" && timeoutMs>0) ? timeoutMs : NET_TIMEOUT_MS;
   const ctrl = new AbortController();
-  const to = setTimeout(()=>ctrl.abort(), NET_TIMEOUT_MS);
+  const to = setTimeout(()=>ctrl.abort(), limit);
   let resp;
   try{
     resp = await fetch(API, {
@@ -404,7 +444,7 @@ async function apiCall(body){
     });
   }catch(e){
     throw isNetworkError(e)
-      ? netError(`${NET_TIMEOUT_MS/1000} 秒内没有响应（连接超时或被中断，多为代理/链路不稳）`)
+      ? netError(`${Math.round(limit/1000)} 秒内没有响应（连接超时或被中断，多为代理/链路不稳）`)
       : e;
   }finally{ clearTimeout(to); }
 
@@ -459,10 +499,10 @@ function isAuthError(e){
 
 /* 带令牌的调用：令牌失效时重登一次再重试一次。
    只对"服务器明确拒绝"（非网络类）重试；网络类直接上抛，避免请求可能已被执行时重复提交。 */
-async function authedCall(fn, extra={}){
+async function authedCall(fn, extra={}, timeoutMs){
   if(!token) await login();
   try{
-    return await apiCall(envelope(fn, extra));
+    return await apiCall(envelope(fn, extra), timeoutMs);
   }catch(e){
     if(isNetworkError(e) || /DOWNLOAD_NEW_VERSION/.test(e.message)) throw e;
     const reused = tokenFromCache;   // 沿用缓存令牌时放宽：任何非网络错误都当作"可能失效"重登一次
@@ -470,7 +510,7 @@ async function authedCall(fn, extra={}){
     log(`会话令牌不可用（${e.message}），重新登录后重试一次`, "warn");
     clearToken();
     await login();
-    return await apiCall(envelope(fn, extra));
+    return await apiCall(envelope(fn, extra), timeoutMs);
   }
 }
 
@@ -974,12 +1014,22 @@ function planKeyBatches(spec, total, allowGlory){
   return {batches:out, total:keyPart+gloryPart, keyPart, gloryPart, gloryCost:gloryPart*GLORY_PER_CHEST};
 }
 
+/* 合并响应里的余额：只覆盖本次真正带回来的字段，未带的保留旧值。
+   Orbs（紫球库存，键为字符串的映射）只在库存变化时才出现在响应里，
+   所以必须增量合并，否则每次开箱都会把它冲掉。 */
 function absorbBalance(hero){
-  if(!hero) return;
-  if(Array.isArray(hero.KeyTypes)){
-    keyBalance = {KeyTypes:hero.KeyTypes.slice(), Seals:hero.Seals, Gems:hero.Gems, Gold:hero.Gold, Glory:hero.Glory};
-    saveJSON(KEYBAL_KEY, keyBalance);
-  }
+  if(!hero || typeof hero!=="object") return;
+  const next = keyBalance ? Object.assign({}, keyBalance) : {};
+  let changed = false;
+  if(Array.isArray(hero.KeyTypes)){ next.KeyTypes = hero.KeyTypes.slice(); changed = true; }
+  if(hero.Orbs && typeof hero.Orbs==="object"){ next.Orbs = Object.assign({}, hero.Orbs); changed = true; }
+  if(typeof hero.Seals==="number"){ next.Seals = hero.Seals; changed = true; }
+  if(typeof hero.Gems==="number"){ next.Gems = hero.Gems; changed = true; }
+  if(typeof hero.Gold==="number"){ next.Gold = hero.Gold; changed = true; }
+  if(typeof hero.Glory==="number"){ next.Glory = hero.Glory; changed = true; }
+  if(!changed) return;
+  keyBalance = next;
+  saveJSON(KEYBAL_KEY, keyBalance);
 }
 
 /* 卡牌 id → 名称：数据来自 Taran 数据镜像（Garyatrics 托管的 Troops_Chinese.json） */
@@ -1168,10 +1218,10 @@ async function openKeys(){
       if(bt.fund==="glory") gloryOpened += openedThis; else keyOpened += openedThis;
       rows.push({b, fund:bt.fund, amount, opened:openedThis, sums:pr.sums, newCount:pr.news.length});
 
-      if(Array.isArray(pr.hero.KeyTypes)){
-        const after = pr.hero.KeyTypes.slice();
+      if(pr.hero && (Array.isArray(pr.hero.KeyTypes) || pr.hero.Orbs)){
+        const after = Array.isArray(pr.hero.KeyTypes) ? pr.hero.KeyTypes.slice() : null;
         absorbBalance(pr.hero);
-        if(before) calibrateKeyIndex(spec.id, before, after, pr.keysSpent);
+        if(before && after) calibrateKeyIndex(spec.id, before, after, pr.keysSpent);
       }
 
       // 神话部队：日志里同时给出名称，便于直接辨认
@@ -1293,6 +1343,192 @@ function renderKeyPanel(){
   news.innerHTML = newsHtml;
 }
 
+/* ===================== 公会印记紫球：开启与汇总 ===================== */
+function orbSpec(){
+  const v = Number(document.getElementById("orbType").value);
+  return ORB_SPECS.find(o=>o.id===v) || ORB_SPECS[0];
+}
+
+/* 球库存（NewHeroData.Orbs 的字符串键映射），未知返回 null */
+function orbStockOf(orbId){
+  if(!keyBalance || !keyBalance.Orbs || typeof keyBalance.Orbs!=="object") return null;
+  const v = keyBalance.Orbs[String(orbId)];
+  return typeof v==="number" ? v : null;
+}
+
+function parseOrbResult(res){
+  const arr = res.SimpleRewardArray || [];
+  let gained = 0;
+  for(const e of arr){
+    if(e.Type==="seal") gained += (typeof e.Amount==="number" ? e.Amount : 0);
+  }
+  const hero = res.NewHeroData || {};
+  const gd = res.GuildData || {};
+  return {
+    gained, hero,
+    seals: typeof hero.Seals==="number" ? hero.Seals : null,
+    weekly: typeof hero.GuildSealsWeekly==="number" ? hero.GuildSealsWeekly : null,
+    guildWeekly: typeof gd.SealsWeekly==="number" ? gd.SealsWeekly : null
+  };
+}
+
+/* 只带必要字段：claim_seals 与 open_key 一样不需要 HeroData 整包存档（实测只有 OrbUsed 必填）。
+   库存已知才上报 OrbUsedCount；未知时直接省略，让服务器按自己的记录扣减，绝不编造数字。 */
+async function callClaimSeals(orbId, orbCount){
+  const extra = {OrbUsed: orbId};
+  if(typeof orbCount==="number" && orbCount>=0) extra.OrbUsedCount = orbCount;
+  return await authedCall("claim_seals", extra, CLAIM_SEALS_TIMEOUT_MS);
+}
+
+async function openOrbs(){
+  if(orbBusy) return;
+  const spec = orbSpec();
+  const input = document.getElementById("orbAmount");
+  let total = Math.floor(Number(input.value));
+  if(!(total>0)){ log("请输入大于 0 的开启数量", "warn"); return; }
+  if(total>ORB_OPEN_MAX){ total = ORB_OPEN_MAX; input.value = total; log(`单次最多开启 ${ORB_OPEN_MAX} 个紫球，已自动调整`, "warn"); }
+
+  const stock = orbStockOf(spec.id);
+  let planned = total;
+  if(stock!=null){
+    if(stock<=0){
+      log(`${spec.name}库存为 0，无法开启`, "error");
+      await showDialog({
+        title:`${spec.name}不足`, tone:"warn",
+        message:`当前${spec.name}库存 0 个（每个 +${fmtInt(spec.seals)} 印记）。\n请先在游戏内补充紫球，或换另一种紫球。`,
+        okText:"知道了"
+      });
+      return;
+    }
+    if(stock < planned) planned = stock;
+  }
+
+  const estMin = Math.max(1, Math.round(planned*45/60));
+  const okToOpen = await showDialog({
+    title:"确认开启紫球",
+    message:`开启 ${fmtInt(planned)} 个「${spec.name}」\n每个 +${fmtInt(spec.seals)} 印记，实测逐个提交（游戏内一次只能开一个球）\n` +
+      (stock==null
+        ? `库存未知：按服务器实际数量逐个开启，球用尽会自动停止\n`
+        : `当前库存 ${fmtInt(stock)} 个` + (planned<total ? `，只够 ${fmtInt(planned)} 个，已从 ${fmtInt(total)} 个自动下调` : "") + `\n`) +
+      `单个请求约 30–60 秒，预计耗时 ${estMin} 分钟\n\n开启会真实消耗紫球，不可撤销。`,
+    okText:"确认开启", cancelText:"取消", showCancel:true
+  });
+  if(!okToOpen) return;
+  if(planned < total) input.value = planned;
+
+  orbBusy = true;
+  const btn = document.getElementById("btnOpenOrbs");
+  btn.disabled = true; btn.textContent = "准备中…";
+  const prog = document.getElementById("orbProgress");
+  prog.textContent = "";
+
+  const rows = [];
+  let opened = 0, gained = 0, sealsAfter = null, weeklyAfter = null, aborted = "";
+  try{
+    if(!token) await login();
+    else { try{ await login(); }catch(e){ log("刷新令牌失败，沿用现有令牌: "+e.message, "warn"); } }
+    absorbBalance(lastUser);
+
+    for(let i=1;i<=planned;i++){
+      const before = orbStockOf(spec.id);
+      btn.textContent = `开启中 ${i}/${planned}`;
+      prog.textContent = `正在开启第 ${i}/${planned} 个（${spec.name}）…单个请求约 30–60 秒`;
+      let res;
+      try{
+        res = await callClaimSeals(spec.id, before);
+      }catch(e){
+        if(isNetworkError(e)){
+          // 网络类失败绝不重发：服务器可能已经把这个球开了，重发会多开一个
+          aborted = `第 ${i} 个请求超时或链路中断（${e.message}），服务器可能已执行，为避免重复开启已停止；请回游戏确认库存后再继续`;
+          log(`开紫球已停止：${aborted}`, "error");
+          break;
+        }
+        // 非网络错误＝服务器明确拒绝（库存不足、球类型不可用等）：保留已完成的部分，停在这里
+        aborted = `第 ${i} 个被服务器拒绝（${e.message}），已停止`;
+        log(`开紫球已停止：${aborted}`, "error");
+        break;
+      }
+      const pr = parseOrbResult(res);
+      absorbBalance(pr.hero);
+      const after = orbStockOf(spec.id);
+      gained += pr.gained;
+      if(pr.seals!=null) sealsAfter = pr.seals;
+      if(pr.weekly!=null) weeklyAfter = pr.weekly;
+      rows.push({i, orbId:spec.id, orbName:spec.name, gained:pr.gained, seals:pr.seals, weekly:pr.weekly, stockAfter:after});
+      log(`开紫球｜第 ${i}/${planned} 个 ${spec.name}｜印记 +${pr.gained}｜印记余额 ${pr.seals==null?"—":pr.seals}｜本周公会印记 ${pr.weekly==null?"—":pr.weekly}`);
+
+      if(pr.gained <= 0){
+        aborted = `第 ${i} 个没有拿到印记（可能本周印记上限已满或该球不可用），已停止`;
+        log(aborted, "warn");
+        break;
+      }
+      const consumed = (before!=null && after!=null) ? (before-after) : null;
+      if(consumed!=null && consumed<=0){
+        aborted = `第 ${i} 个服务器没有扣减${spec.name}库存（上报 ${before}，实际 ${after}），已停止并同步库存`;
+        log(aborted, "warn");
+        break;
+      }
+      opened++;
+      if(i<planned) await new Promise(r=>setTimeout(r, ORB_GAP_MS));
+    }
+
+    orbRun = {
+      ts:nowMs(), date:localDate(nowMs()),
+      typeId:spec.id, typeName:spec.name,
+      requested:total, planned, opened, gained,
+      sealsAfter, weeklyAfter, rows, aborted
+    };
+    saveJSON(ORBRUN_KEY, orbRun);
+    log(`开紫球${aborted?"提前结束":"完成"}｜共 ${opened} 个｜印记 +${fmtInt(gained)}` +
+      (sealsAfter!=null?`｜印记余额 ${fmtInt(sealsAfter)}`:"") +
+      (weeklyAfter!=null?`｜本周公会印记 ${fmtInt(weeklyAfter)}`:""));
+  }catch(e){
+    log("开紫球异常: "+e.message, "error");
+  }finally{
+    orbBusy = false;
+    btn.disabled = false; btn.textContent = "开始开启";
+    prog.textContent = "";
+    renderOrbPanel();
+  }
+}
+
+function renderOrbPanel(){
+  if(!document.getElementById("orbBody")) return;
+  const spec = orbSpec();
+  const stock = orbStockOf(spec.id);
+  document.getElementById("orbStock").textContent = stock==null
+    ? "库存：—（开启一次后自动校准）"
+    : `库存：${fmtInt(stock)} 个`;
+  const other = ORB_SPECS.filter(o=>o.id!==spec.id).map(o=>{
+    const s = orbStockOf(o.id);
+    return `${o.name} ${s==null?"—":fmtInt(s)+" 个"}`;
+  }).join(" · ");
+  document.getElementById("orbHint").textContent =
+    `${spec.name}每个 +${fmtInt(spec.seals)} 印记（实测）；游戏内一次只能开一个球，批量按个数逐个提交，每个请求约 30–60 秒。` +
+    (other ? `当前其他紫球：${other}。` : "") +
+    `球的库存只在开球或开箱的响应里带回，未知时显示“—”。`;
+
+  const sum = document.getElementById("orbSummary");
+  const body = document.getElementById("orbBody");
+  if(!orbRun){
+    sum.innerHTML = `<div class="empty">尚未开启。选择紫球类型和数量后点击“开始开启”。</div>`;
+    body.innerHTML = `<tr><td colspan="5" class="empty">暂无开启记录</td></tr>`;
+    return;
+  }
+  sum.innerHTML = `
+    <div class="key-stats">
+      <div><div class="k">已开启</div><div class="v">${fmtInt(orbRun.opened)} 个</div></div>
+      <div><div class="k">印记</div><div class="v">+${fmtInt(orbRun.gained||0)}</div></div>
+      <div><div class="k">印记余额</div><div class="v">${orbRun.sealsAfter==null?"—":fmtInt(orbRun.sealsAfter)}</div></div>
+      <div><div class="k">本周公会印记</div><div class="v">${orbRun.weeklyAfter==null?"—":fmtInt(orbRun.weeklyAfter)}</div></div>
+    </div>
+    <div class="hint">${esc(orbRun.typeName)}｜${fmtTime(orbRun.ts)}｜计划 ${fmtInt(orbRun.planned)} 个${orbRun.aborted?`｜${esc(orbRun.aborted)}`:""}</div>`;
+
+  body.innerHTML = (orbRun.rows||[]).map(r=>
+    `<tr><td>第 ${r.i} 个</td><td>${esc(r.orbName)}</td><td>+${fmtInt(r.gained)}</td><td>${r.seals==null?"—":fmtInt(r.seals)}</td><td>${r.weekly==null?"—":fmtInt(r.weekly)}</td></tr>`
+  ).join("") || `<tr><td colspan="5" class="empty">暂无开启记录</td></tr>`;
+}
+
 /* ===================== 事件绑定 ===================== */
 document.getElementById("dialogOk").onclick=()=>closeDialog(true);
 document.getElementById("dialogCancel").onclick=()=>closeDialog(false);
@@ -1350,6 +1586,16 @@ window.addEventListener("offline", ()=>{
   };
   renderKeyPanel();
   ensureTroopNames().then(()=>{ if(keyRun) renderKeyPanel(); }).catch(()=>{});
+})();
+
+(function initOrbPanel(){
+  const sel = document.getElementById("orbType");
+  ORB_SPECS.forEach(o=>{ const op=document.createElement("option"); op.value=String(o.id); op.textContent=o.name; sel.appendChild(op); });
+  sel.value = String(ORB_SPECS[0].id);
+  document.getElementById("orbAmount").value = 1;
+  sel.onchange = ()=> renderOrbPanel();
+  document.getElementById("btnOpenOrbs").onclick = openOrbs;
+  renderOrbPanel();
 })();
 
 fillForm();
