@@ -303,7 +303,7 @@ body.has-endbar{padding-bottom:8px}
 @media (max-width:767px){
   body{padding:12px 10px 22px}
   header{margin-bottom:8px}
-  /* 手机端也保留难度条：只留 7×7 / 10×10 两个档，压成一行小胶囊 */
+  /* 手机端也保留难度条：7×7 / 10×10 / 15×15 三个档，压成一行小胶囊 */
   .lvrow{margin:6px auto 4px;gap:5px;max-width:none;justify-content:center;flex-wrap:nowrap}
   .levels{max-width:none;gap:4px;padding:3px}
   .lv{padding:4px 9px;font-size:11px;border-radius:9px;gap:3px}
@@ -461,8 +461,8 @@ html.dark body.cb .cell.fixed{background:#000 !important}
   </div>
 
   <p class="hint">
-    <span class="hint-pc">单击或拖动格子标白叉，<b>双击</b>翻出苑小苑；划过已标白叉的非固定格子可取消；<b>右键</b>可解除单格固定。<br><b>N&nbsp;≥&nbsp;18</b> 时<span class="nw">翻出苑小苑</span>，同行、同列、同色块与它周围 8 格会<b>自动打叉并固定</b>（X 变<b>黑</b>，且不可解除）；<b>N&nbsp;≤&nbsp;17</b> <span class="nw">只翻苑小苑</span>。开<b>色盲模式</b>后固定格整格变黑。</span>
-    <span class="hint-touch">轻点或滑动格子标白叉，<b>双击</b>翻出苑小苑；划过已标白叉的非固定格子可取消；解除固定用上面的按钮。<br><b>N&nbsp;≥&nbsp;18</b> 时<span class="nw">翻出苑小苑</span>，同行、同列、同色块与它周围 8 格会<b>自动打叉并固定</b>（X 变<b>黑</b>，且不可解除）；<b>N&nbsp;≤&nbsp;17</b> <span class="nw">只翻苑小苑</span>。开<b>色盲模式</b>后固定格整格变黑。</span>
+    <span class="hint-pc">单击或拖动格子标白叉，<b>双击</b>翻出苑小苑；划过已标白叉的非固定格子可取消；<b>右键</b>可解除单格固定。<br><span class="nw">翻出苑小苑</span>后，同行、同列、同色块与它周围 8 格会<b>自动打叉并固定</b>（X 变<b>黑</b>，且不可解除）。开<b>色盲模式</b>后固定格整格变黑。</span>
+    <span class="hint-touch">轻点或滑动格子标白叉，<b>双击</b>翻出苑小苑；划过已标白叉的非固定格子可取消；解除固定用上面的按钮。<br><span class="nw">翻出苑小苑</span>后，同行、同列、同色块与它周围 8 格会<b>自动打叉并固定</b>（X 变<b>黑</b>，且不可解除）。开<b>色盲模式</b>后固定格整格变黑。</span>
   </p>
 </div>
 
@@ -1187,8 +1187,8 @@ var LEVELS = [
   {n:20, name:"极限"}
 ];
 var N_MIN = 5, N_MAX = 20;
-var MOBILE_N_MIN = 7, MOBILE_N_MAX = 10;   // 手机端可玩范围：7×7 ~ 10×10
-var AUTO_FIX_MIN_N = 18;   // 翻猫后自动打叉并固定只在 N ≥ 18 时提供，小盘交给玩家自己推理
+var MOBILE_N_MIN = 7, MOBILE_N_MAX = 15;   // 手机端可玩范围：7×7 ~ 15×15
+var AUTO_FIX_MIN_N = 5;    // 翻猫后自动打叉并固定在**所有档位**都提供（N ≥ 5，即全档位）
 /* 生命值规则：N >= 18 三颗心，否则两颗 */
 function heartsFor(n){ return n >= 18 ? 3 : 2; }
 
@@ -1417,7 +1417,7 @@ function renderLevels(){
     b.setAttribute("aria-pressed", (S.n === lv.n) ? "true" : "false");
     b.innerHTML = lv.name + "<small>" + lv.n + "×" + lv.n + "</small>";
     b.disabled = S.ended;
-    if(!inRange) b.style.display = "none";       // 手机端只留落在 7~10 的档
+    if(!inRange) b.style.display = "none";       // 手机端只留落在 7~15 的档
     b.addEventListener("click", function(){ startGame(lv.n); });
     levelsEl.appendChild(b);
   });
@@ -1427,7 +1427,7 @@ function renderLevels(){
   for(var k=0; k<ddPop.children.length; k++){
     var op = ddPop.children[k];
     var val = parseInt(op.getAttribute("data-n"), 10);
-    // 下拉面板同样按端过滤：手机端只剩 10/9/8/7
+    // 下拉面板同样按端过滤：手机端只剩 15~7
     if(mobile && (val < MOBILE_N_MIN || val > MOBILE_N_MAX)) op.style.display = "none";
     else op.style.display = "";
     op.setAttribute("aria-selected", op.getAttribute("data-n") === String(S.n) ? "true" : "false");
@@ -1495,6 +1495,11 @@ function computeBoardSize(){
   }
   var labels = mobile ? 42 : 44;                       // 两侧行列标号占位
   var maxW = layoutW - labels - (twoCol ? sideW + colGap : 0);
+  if(mobile){
+    // 手机端硬保证不横向溢出：直接跟视口对齐（内容偶发溢出时 layoutW 会偏大）
+    var vwCap = Math.max(240, (window.innerWidth || vw) - 24);
+    maxW = Math.min(layoutW, vwCap) - labels;
+  }
   if(!mobile){
     // 高度也参与计算：单格先保 34px（20×20 也能看清），屏幕放得下就顺手压进一屏，
     // 实在放不下才让棋盘占满宽度、页面滚动（右侧操作栏是 sticky 的，按钮不会被滚走）
@@ -1741,7 +1746,7 @@ function exclusionCells(ci){
   return out;
 }
 
-/* 翻出猫后按规则自动打叉并固定（仅 N ≥ AUTO_FIX_MIN_N 时调用） */
+/* 翻出猫后按规则自动打叉并固定（所有档位都会调用） */
 function autoExclude(ci){
   var list = exclusionCells(ci), cnt = 0;
   for(var q=0;q<list.length;q++){
@@ -1767,7 +1772,7 @@ function attemptCat(i){
     S.marks.delete(i);
     S.revealed.add(i);
     paintCell(i);
-    if(S.n >= AUTO_FIX_MIN_N) autoExclude(i);   // 只在大盘（N ≥ 18）自动排除+固定
+    if(S.n >= AUTO_FIX_MIN_N) autoExclude(i);   // 所有档位：翻猫即按规则自动排除+固定
     renderHUD();
     if(S.revealed.size === S.n) endGame("win");
   }else{
@@ -2315,7 +2320,7 @@ function runSelfTest(){
     var yEl = board.querySelector(".cell.cat .yuan");
     check("翻出的格子渲染苑小苑欢迎图（" + (yEl ? yEl.getAttribute("src") : "null") + "）", !!yEl && /welcome-emoji[.]png/.test(yEl.getAttribute("src")));
 
-    // 4b 翻猫后的自动排除：仅在 N ≥ AUTO_FIX_MIN_N 提供；小盘只翻猫，标记全手动
+    // 4b 翻猫后的自动排除：所有档位都自动排除 + 自动固定
     var expList = exclusionCells(cat);
     var AUTO = S.n >= AUTO_FIX_MIN_N;
     if(AUTO){
@@ -2326,19 +2331,12 @@ function runSelfTest(){
         else if(!mk1.fixed || !mk1.auto) allFixed = false;
         if(S.revealed.has(expList[q1])) noCat = false;
       }
-      check("N≥18 翻出猫 → 同行/同列/同色块/周围8格 自动打叉（" + expList.length + " 格）", allMarked);
+      check("任意档位（当前 " + S.n + "×" + S.n + "）翻出猫 → 同行/同列/同色块/周围8格 自动打叉（" + expList.length + " 格）", allMarked);
       check("自动标记全部自动固定（X 变黑，status=auto）", allFixed && allMarked);
       check("自动排除不会误伤已翻出的猫", noCat);
       var autoIdx = expList[0], livesA = S.lives;
       await _dbl(autoIdx); await _sleep(60);
       check("双击已自动排除的格 → 无反应且不扣心", S.lives === livesA && !S.wrong.has(autoIdx));
-    }else{
-      var anyAuto = 0;
-      for(var q2=0;q2<expList.length;q2++){
-        var mk2 = S.marks.get(expList[q2]);
-        if(mk2 && mk2.auto) anyAuto++;
-      }
-      check("N<18（当前 " + S.n + "×" + S.n + "）→ 翻猫只翻猫，不自动打叉/固定（" + expList.length + " 格应全留白）", anyAuto === 0);
     }
 
     // 4c 回归：翻猫前手动固定过的同块格，翻猫时必须升级为「自动固定」，
@@ -2427,19 +2425,15 @@ function runSelfTest(){
           getComputedStyle(barOpen).backgroundColor === "rgb(255, 255, 255)" &&
           el1.style.background === origRGB);
 
-    // 6b 翻猫自动固定的格不可解除（仅大盘会出现自动固定）
+    // 6b 翻猫自动固定的格不可解除（全档位都会出现自动固定）
     var autoBefore = 0;
     S.marks.forEach(function(mk){ if(mk.auto) autoBefore++; });
     btnUnfix.click(); await _sleep(60);
     var autoStill = 0;
     S.marks.forEach(function(mk){ if(mk.auto && mk.fixed) autoStill++; });
-    if(AUTO){
-      check("解除固定 → 自动固定的 " + autoBefore + " 格不受影响", autoBefore > 0 && autoStill === autoBefore);
-      _rightClick(expList[0]); await _sleep(60);
-      check("右键自动固定格 → 仍为固定（不可解）", !!(S.marks.get(expList[0]) && S.marks.get(expList[0]).fixed));
-    }else{
-      check("N<18 → 场上没有任何自动固定格（解除固定不影响手动标记）", autoBefore === 0);
-    }
+    check("解除固定 → 自动固定的 " + autoBefore + " 格不受影响", autoBefore > 0 && autoStill === autoBefore);
+    _rightClick(expList[0]); await _sleep(60);
+    check("右键自动固定格 → 仍为固定（不可解）", !!(S.marks.get(expList[0]) && S.marks.get(expList[0]).fixed));
 
     // 7 右键解固（仅手动固定的格子可以解）
     btnFix.click(); await _sleep(60);
